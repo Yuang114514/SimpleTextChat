@@ -22,5 +22,8 @@ build
 eclipse
 run
 
+# publishing tokens
+secrets.json
+
 # Files from Forge MDK
 forge*changelog.txt
