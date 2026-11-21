@@ -129,7 +129,11 @@ rootProject.tasks.named('modrinth').configure {
     }
 }
 
-def curseApi = 'https://api.curseforge.com/v1'
+// Files are uploaded through the legacy author endpoint: the v1 API only exposes reads, and the
+// author website (authors.curseforge.com) is a browser-only chunked uploader that needs a session
+// cookie. This route authenticates with an X-Api-Token header and takes one multipart POST.
+def curseUploadBase = 'https://legacy.curseforge.com'
+def curseUserAgent = 'SimpleTextChat-Publisher/1.0 (+https://github.com/Yuang114514/SimpleTextChat)'
 
 rootProject.tasks.register('publishCurseForge') {
     group = 'publishing'
@@ -149,12 +153,12 @@ rootProject.tasks.register('publishCurseForge') {
 
         def changelog = changelogFile.getText('UTF-8')
         def metadata = [
-                changelog    : changelog,
-                changelogType: 'markdown',
-                displayName  : "Simple Text Chat ${rootProject.version}",
-                releaseType  : publishType,
-                // The v1 upload API resolves the version *names* itself, so no ID lookups are needed.
-                gameVersions : curseforgeVersionNames,
+                changelog       : changelog,
+                changelogType   : 'markdown',
+                displayName     : "Simple Text Chat ${rootProject.version}",
+                releaseType     : publishType,
+                // The upload API accepts version *names* through gameVersionNames, so no id lookup is needed.
+                gameVersionNames: curseforgeVersionNames,
         ]
 
         if (publishDebug || curseforgeToken.isEmpty()) {
@@ -164,10 +168,11 @@ rootProject.tasks.register('publishCurseForge') {
         }
 
         def boundary = "----STCPublish${System.currentTimeMillis()}"
-        def connection = (HttpURLConnection) new URL("${curseApi}/projects/${curseforgeProjectId}/uploadFile".toString()).openConnection()
+        def connection = (HttpURLConnection) new URL("${curseUploadBase}/api/projects/${curseforgeProjectId}/upload-file".toString()).openConnection()
         connection.setRequestMethod('POST')
         connection.setRequestProperty('Accept', 'application/json')
-        connection.setRequestProperty('x-api-key', curseforgeToken)
+        connection.setRequestProperty('User-Agent', curseUserAgent)
+        connection.setRequestProperty('X-Api-Token', curseforgeToken)
         connection.setRequestProperty('Content-Type', 'multipart/form-data; boundary=' + boundary)
         connection.setDoOutput(true)
         connection.setChunkedStreamingMode(8192)
@@ -188,7 +193,11 @@ rootProject.tasks.register('publishCurseForge') {
         int code = connection.responseCode
         def body = (code >= 200 && code < 300 ? connection.inputStream : connection.errorStream)?.getText('UTF-8')
         if (code < 200 || code >= 300) {
-            throw new GradleException("CurseForge upload failed (HTTP ${code}): ${body}")
+            def mitigated = connection.getHeaderField('Cf-Mitigated')
+            def hint = mitigated == 'challenge'
+                    ? ' CurseForge answered with a Cloudflare browser challenge; run the upload from a network that is not challenged, or upload the jar manually on the project page.'
+                    : ''
+            throw new GradleException("CurseForge upload failed (HTTP ${code}): ${body}${hint}")
         }
         rootProject.logger.lifecycle("CurseForge upload succeeded: ${body}")
     }
