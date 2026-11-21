@@ -167,7 +167,17 @@ rootProject.tasks.register('publishCurseForge') {
             return
         }
 
+        def metadataJson = JsonOutput.toJson(metadata)
         def boundary = "----STCPublish${System.currentTimeMillis()}"
+        def partHead = "--${boundary}\r\n" +
+                'Content-Disposition: form-data; name="metadata"\r\n' +
+                'Content-Type: application/json\r\n\r\n' +
+                metadataJson +
+                "\r\n--${boundary}\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"${jarFile.name}\"\r\n" +
+                'Content-Type: application/java-archive\r\n\r\n'
+        def partTail = "\r\n--${boundary}--\r\n"
+
         def connection = (HttpURLConnection) new URL("${curseUploadBase}/api/projects/${curseforgeProjectId}/upload-file".toString()).openConnection()
         connection.setRequestMethod('POST')
         connection.setRequestProperty('Accept', 'application/json')
@@ -175,19 +185,15 @@ rootProject.tasks.register('publishCurseForge') {
         connection.setRequestProperty('X-Api-Token', curseforgeToken)
         connection.setRequestProperty('Content-Type', 'multipart/form-data; boundary=' + boundary)
         connection.setDoOutput(true)
-        connection.setChunkedStreamingMode(8192)
+        // A fixed length keeps the 26 MB body off chunked transfer encoding, which some proxies mangle.
+        connection.setFixedLengthStreamingMode(
+                partHead.getBytes(StandardCharsets.UTF_8).length + jarFile.length() + partTail.getBytes(StandardCharsets.UTF_8).length)
 
         connection.outputStream.withCloseable { out ->
             def write = { String text -> out.write(text.getBytes(StandardCharsets.UTF_8)) }
-            write("--${boundary}\r\n")
-            write('Content-Disposition: form-data; name="metadata"\r\n')
-            write('Content-Type: application/json\r\n\r\n')
-            write(JsonOutput.toJson(metadata))
-            write("\r\n--${boundary}\r\n")
-            write("Content-Disposition: form-data; name=\"file\"; filename=\"${jarFile.name}\"\r\n")
-            write('Content-Type: application/java-archive\r\n\r\n')
+            write(partHead)
             jarFile.withInputStream { input -> input.transferTo(out) }
-            write("\r\n--${boundary}--\r\n")
+            write(partTail)
         }
 
         int code = connection.responseCode
