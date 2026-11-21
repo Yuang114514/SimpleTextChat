@@ -1,102 +1,105 @@
 ---
 name: minecraft-multiversion
-description: "Organize one Minecraft mod across several Minecraft versions and loaders as a common core plus per-version subprojects, abstract only the APIs that really changed, keep the Gradle-JVM/toolchain matrix straight, and publish the resulting jars to Modrinth and CurseForge."
-whenToUse: "When a Minecraft mod must support several game versions or both Fabric and Forge; when adding a new MC version, splitting an existing single-version repo, porting feature commits between branches, wiring Modrinth/CurseForge publishing, or debugging version-specific compile failures and jar/publish mistakes."
+description: "Structure one Minecraft mod across many game versions and loaders as a thin common core plus per-version projects, push every version-specific API behind one small interface, and keep the Gradle-JVM versus mod-Java split straight when building and publishing."
+whenToUse: "When a mod must ship for several Minecraft versions or for both Fabric and Forge; when adding a new MC version, splitting a single-version mod into a common core plus version projects, abstracting version-specific APIs, porting feature work between version branches, or debugging version-dependent build and publishing failures."
 metadata:
-  version: "1.0.0"
+  version: "2.0.0"
   author: "lead"
-  verified_on: "SimpleTextChat, 1.20.1 Forge + 1.20.1..26.x Fabric, 2026-11"
+  note: "Distilled from a mod that ships 1.20.1 through 26.x on Fabric and Forge."
 ---
 
-# Minecraft mod: common core + version subprojects
+# Multi-version Minecraft mods: common core + per-version projects
 
-## Shape of the repo
+## The three layers
 
+1. **Core** — domain logic and UI composition that touches only Minecraft APIs stable across the whole supported range.
+2. **Platform seam** — one small interface per capability that actually changed between versions, with one implementation per version project, chosen once at startup.
+3. **Loader glue** — entrypoints, event registration, keybindings, config-spec wiring, resources, metadata files.
+
+The invariant: version differences live in layer 2 and 3 only. A new game version should add an *implementation*, never an `if (version == ...)` in core. If you cannot name the seam an API difference belongs to, that difference is not yet understood.
+
+## Choosing the seam
+
+- Abstract a *verb of the game API*, not a feature of the mod: "make a cycle button", "open this URI", "build a vertical layout", "register the HUD".
+- Extend the interface when an API is renamed, moved, or re-signatured across versions.
+- When a type simply does not exist on some versions, prefer a self-contained shim widget in core over an interface method — the seam is for calls, shims are for missing types.
+- Leave stable APIs alone. `Component`, `Screen`, `GuiGraphics`, `EditBox`, `CycleButton` usually compile unchanged across a loader's range; abstracting them is pure cost.
+- Keep the seam additive: existing implementations keep compiling when a method is added for a newer version.
+
+## Wiring the build
+
+Two shapes; pick the one your build plugin tolerates:
+
+- **Project per version** (Fabric/Loom): `settings.gradle` includes `common` and each version project; every version project applies the loader plugin, depends on `project(':common')`, and carries its own resources and metadata (`fabric.mod.json`). Client-only code can live in a split source set.
+- **Single project, merged sources** (Forge/ForgeGradle): one Gradle project whose `sourceSets.main.java.srcDirs` lists the common dir plus the version dir, with resources taken only from the version dir. Reobfuscation and jar-in-jar keep working; a true multi-module Forge build is where toolchains start fighting back.
+
+Either way the version project owns: loader entrypoint, event handlers, resource files, loader descriptor, and the seam implementation.
+
+## Version ranges and branches
+
+- A branch covers a *range* that shares one seam, e.g. `fabric/1.20.5-1.21.11`. Branch names encode loader plus range; that is how a reader knows which subprojects to expect.
+- One project per minor release whose API breaks. Each project declares the **list** of game versions it is compatible with, not only its own build version — that list is what publishing consumes.
+- Adding a game version: try the existing project first, bumping only its compatibility list. Create a project when the compiler says the API moved.
+- Leave unused versions out of the branch; delete dead helpers instead of keeping compatibility branches.
+
+### Worked example — `fabric/1.20.5-1.21.11`
+
+```text
+settings.gradle → common, 1.20.5, 1.21, 1.21.5, 1.21.6, 1.21.9, 1.21.11
+
+1.20.5  → 1.20.5, 1.20.6
+1.21    → 1.21, 1.21.1, 1.21.2, 1.21.3, 1.21.4
+1.21.5  → 1.21.5
+1.21.9  → 1.21.9, 1.21.10
+1.21.11 → 1.21.9, 1.21.10, 1.21.11
 ```
-common/            loader independent code (config, core, api, screens)
-1.20.1/ 1.20.2/    one subproject per version *range* that needs its own code
-settings.gradle    include 'common', '1.20.1', '1.20.2', ...
-```
 
-Two valid wiring styles; pick by loader:
+Eleven game versions covered by five projects: each carries its own `minecraft_version`, matching loader/API dependency versions, and the compatibility list above. A project exists only where the API actually moved; the overlap at 1.21.9–1.21.11 is intentional (two lines converge on the same API).
 
-- **Fabric / Loom**: real multi-project. Each version project applies Loom, depends on `project(':common')`, and may use `loom.splitEnvironmentSourceSets()` so client-only code lives in `src/client/java`.
-- **Forge / ForgeGradle 6**: keep one Gradle project and merge source dirs —
-  `sourceSets.main.java.srcDirs = ['common/src/main/java', '1.20.1/src/main/java']`,
-  resources from the version dir only (`1.20.1/src/main/resources`). ForgeGradle reobf/jarJar then keep working; a true multi-project with `reobf` is fragile.
+## Toolchain matrix
 
-Directory split rule: put anything that compiles against loader APIs or Minecraft APIs used identically everywhere in `common`; put the `@Mod`/entrypoint, event wiring, keybinding registration, config-spec integration, resources and `META-INF`/`fabric.mod.json` in the version project.
+The mod's bytecode target and the JVM that runs Gradle are independent decisions:
 
-## Version abstraction — the one rule that scales
-
-Do not branch on version numbers. Add one narrow interface and implement it per version:
-
-```java
-public interface IMinecraftVersionHelper {
-    void setScreen(Screen screen);
-    KeyMapping getFeatureToggleKey();
-    void openUri(String uri);
-    HoverEvent getShowTextEvent(Component text);
-    <T> CycleButton.Builder<T> cycleButtonBuilder(Function<T, Component> onChange, T initial);
-    LinearLayout createVerticalLayout(int w, int h);
-    LayoutSettings defaultLayoutSettings(LinearLayout layout);
-}
-```
-
-- `MinecraftVersionHelper.HELPER` is set once at client init by the version project (`new Minecraft1_20_1VersionHelper()`).
-- `common` code calls only `MinecraftVersionHelper.HELPER.*`; it never imports a version-specific class.
-- Extend the interface when an API breaks; never fork a whole screen for one version.
-- Keep the interface API-shaped (what changed), not feature-shaped (what the mod does).
-
-## Branch and version strategy
-
-- Branch name = loader + covered range: `fabric/1.20.1-1.20.4`, `forge/1.20.1`, `fabric/1.20.5-1.21.11`.
-- A subproject publishes every game version its helper is binary compatible with, e.g. the 1.20.2 project also lists 1.20.3.
-- New MC version: first try adding it to an existing subproject's publish list; only add a subproject when compilation actually breaks.
-- Porting features between branches: the release-version "pump" commits usually only bump other subprojects' `gradle.properties`, so cherry-picking them is a no-op. Port by feature: copy the final file from the source branch and adapt imports/loader calls, never reformat whole files.
-
-## Real breakpoints worth remembering
-
-- **1.20.2 layout rename**: `LinearLayout(w, h, Orientation)` → `LinearLayout.vertical()/horizontal()`; `defaultChildLayoutSetting()` → `defaultCellSetting()`, `newChildLayoutSettings()` → `newCellSettings()`.
-- **`SpacerElement`** only exists from ~1.20.5; earlier versions need a tiny local spacer widget.
-- **ModMenu 9.2.0** pulls `eu.pb4:placeholder-api`, which is not in the default repositories → pin an older version (9.0.0 for 1.20.4) or add the repo.
-
-## Toolchain matrix (most build failures live here)
-
-| Stack | Gradle | JVM that runs Gradle | Mod bytecode |
+| Build plugin | Gradle | JVM that runs Gradle | Mod bytecode |
 |---|---|---|---|
-| Fabric Loom 1.19 + CurseForgeGradle 1.3.33 | 9.x | 25 | Java 17 |
-| ForgeGradle 6.0 | 8.8 | 17 or 21 (not 25) | Java 17 |
+| Fabric Loom 1.19 | 9.x | 25 | lowest supported (often 17) |
+| ForgeGradle 6 | 8.8 | 17 or 21 (not 25) | 17 |
 
-- Toolchain ≠ Gradle JVM. Keep `java.toolchain.languageVersion = 17` and `options.release = 17`, but launch Gradle with the JVM from the table (`$env:JAVA_HOME=...\OpenJDK21`).
-- CurseForgeGradle 1.3.x is compiled for Java 25 (class major 69) and cannot load on 21; 1.1.x still runs but its legacy endpoints return 403.
-- CI must match: `actions/setup-java` with the same major version.
+- Pin the mod target with a toolchain plus `options.release`, so the Gradle JVM can be newer than the mod.
+- The publishing plugin can force the Gradle JVM: some CurseForge plugins only load on Java 25. If that conflicts with the loader plugin, bypass the plugin (see publishing) instead of upgrading Gradle.
+- CI must install the JVM from the Gradle column, not the mod's target.
 
-## Publishing
+## Abstracting an API change — recipe
 
-- **Modrinth** — Minotaur 2.10.0, one task per subproject: `loaders = ['fabric'|'forge']`, `gameVersions` from a per-subproject `publish_game_versions`, `debugMode = true` for dry runs.
-- **CurseForge** — use the legacy upload API directly:
-  - `POST https://legacy.curseforge.com/api/projects/{projectId}/upload-file`
-  - header `X-Api-Token: <token>`; multipart fields `metadata` (JSON string) and `file`
-  - metadata keys: `changelog`, `changelogType` (`markdown`), `displayName`, `releaseType`, `relations`, and **`gameVersionNames: ["1.20.1","Forge","Java 17","Client"]`**
-  - `gameVersions` is the integer-id variant; sending names there fails with `Expected Integer but got String` (errorCode 1002)
-  - `api.curseforge.com/v1/projects/{id}/uploadFile` **does not exist** (404). The browser's `authors.curseforge.com/.../upload-file-chunk` is a session-authenticated web uploader, not a public API — chunking is not required for ~30 MB jars.
-  - Send the body with a fixed content length, not chunked transfer encoding.
-- Serialize uploads (`mustRunAfter` chain); several 25 MB jars in parallel trip socket timeouts.
-- Secret lookup order: `secrets.json` → environment → `-P` property; keep `secrets.json` in `.gitignore`.
-- The upload file is the jarJar output `*-all.jar`, not the thin `*.jar`.
+1. Bump the version project's minecraft version and build; collect compile errors.
+2. Group them: same call renamed/re-signatured → one seam method; type missing entirely → a shim in core.
+3. Implement the seam method in that version's helper, leaving other helpers untouched.
+4. Touch core only where the *shape* of the call changed, not where only the signature did.
+5. Rebuild every project; a seam that does not compile for old versions is wrong.
 
-## Checklist before saying "built and published"
+## Publishing many jars
 
-1. `./gradlew build` green for every subproject.
-2. Inspect the jar: classes from `common` + version dir, `META-INF/jarjar/*` nested libs, licenses, and a fully expanded `mods.toml` / `fabric.mod.json` (no `${...}` left).
-3. `publishMods -Ppublish_debug=true` prints the exact metadata for both platforms.
-4. Clear stale jars from `build/libs` first — a branch switch leaves the other loader's jars there and they get picked up by upload tasks.
-5. Runtime smoke test is separate from compilation: a clean compile only proves the signatures exist.
+- **Modrinth (Minotaur)**: one publish task per version project; loader list plus the project's compatibility versions. Use debug mode to print metadata without uploading.
+- **CurseForge**: the public upload route is `POST https://legacy.curseforge.com/api/projects/{projectId}/upload-file`, multipart with a `metadata` JSON string and the `file`, authenticated by `X-Api-Token`.
+  - Metadata: `changelog`, `changelogType` (`markdown`), `displayName`, `releaseType`, `relations`, and `gameVersionNames` as an array of names such as `["1.20.1","Forge","Java 17","Client"]`.
+  - The integer variant is `gameVersions`; passing names there fails validation.
+  - There is no `api.curseforge.com/v1/.../uploadFile` route (404), and the browser's `authors.curseforge.com/.../upload-file-chunk` is a session-authenticated web uploader — chunking is not needed for tens of megabytes.
+  - Send a fixed content length, not chunked transfer encoding.
+  - Serialize uploads across projects; several dozen-megabyte bodies in parallel hit socket timeouts.
+- Upload the fat / jar-in-jar artifact users install, not the thin class jar.
+- Tokens: ignored file first, environment and Gradle properties as fallback. A token is not proven valid by a read endpoint answering — probe with metadata-only upload and expect a "missing file" error.
 
-## Known pitfalls
+## Pre-flight checklist
 
-- Java version creep (`List.getFirst()`, pattern switch, record patterns) is caught by compiling with `--release 17`.
-- Keep loader descriptors out of the wrong branch (`fabric.mod.json` inside a Forge resource dir).
-- Cloudflare may challenge non-browser clients on `legacy.curseforge.com`; Java's HttpClient often passes where PowerShell/.NET gets `Cf-Mitigated: challenge`. If challenged, upload from another network or manually.
-- Do not assume a CurseForge token is valid because a read endpoint answered — validate with a metadata-only POST, which returns `Missing field 'file'` (errorCode 1003) once auth and schema both pass.
+1. Every version project builds.
+2. Each jar contains the core classes, the loader descriptor, and a fully expanded metadata file (no unresolved placeholders).
+3. Compatibility lists match reality; nothing claims a version it does not run on.
+4. Publishing dry run prints correct metadata for every project before the first real upload.
+5. Stale artifacts from another branch are cleared out of the output directory first.
+
+## Pitfalls
+
+- Java creep: newer language features (`List.getFirst()`, pattern switches, record patterns) only surface when compiling with an explicit release target.
+- Wrong loader descriptor in the wrong branch's resource directory.
+- Assuming a version range is compatible because it compiles — a range means "same API", which must be checked per seam method.
+- Treating a build that compiles as a build that runs: a compile proves signatures, not behaviour.
